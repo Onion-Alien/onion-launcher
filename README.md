@@ -11,7 +11,7 @@ your favourite apps pops up next to the mouse. Click one, or press its number, a
 Free and open source, for Windows 11. Small (a 1 MB app, no admin rights), and it never goes online.
 
 <!-- release -->
-Version **0.2.10** · [VirusTotal: 70 of 70 clean](https://www.virustotal.com/gui/file/bbb081d512884610d8931c4e149254d6b4787cccd3384f557874bb9552a123ca) · [what's new](CHANGELOG.md)
+Version **0.2.11** · [VirusTotal: 69 of 69 clean](https://www.virustotal.com/gui/file/2d79415f51e05d03a8209aa692e5245d025fe991883f2a4f7b6bce2af0703752) · [what's new](CHANGELOG.md)
 <!-- /release -->
 
 ## Using it

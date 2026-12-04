@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.11 (2026-12-04)
 
 - Fixed: a hotkey picked on one keyboard layout (like Ctrl + ` with UK on) showed as
   "Key 223" with another layout on, and only opened the box in the layout it was picked
