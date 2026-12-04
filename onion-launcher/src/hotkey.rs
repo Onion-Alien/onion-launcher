@@ -37,13 +37,51 @@ impl Capture {
     }
 }
 
+/// The scan code of the key left of 1.
+const LEFT_OF_1: u32 = 0x29;
+
 /// Win + the key left of 1 on this keyboard (` on US layouts, ^ on German, ' on UK...).
 pub fn default_key() -> Hotkey {
-    let key = match unsafe { MapVirtualKeyW(0x29, MAPVK_VSC_TO_VK) } {
+    let key = match unsafe { MapVirtualKeyW(LEFT_OF_1, MAPVK_VSC_TO_VK) } {
         0 => VK_OEM_3.0 as u32,
         vk => vk,
     };
-    Hotkey { mods: MOD_WIN.0, key }
+    Hotkey { mods: MOD_WIN.0, key, sc: LEFT_OF_1 }
+}
+
+/// A combination as pressed now: the key's scan code comes from the layout that's on.
+fn pressed(mods: u32, key: u32) -> Hotkey {
+    Hotkey { mods, key, sc: unsafe { MapVirtualKeyW(key, MAPVK_VK_TO_VSC) } }
+}
+
+/// The punctuation keys (` - = [ ] \ ; ' , . / and the extra one on UK and European
+/// keyboards): the ones whose key code changes from layout to layout.
+fn is_punctuation(vk: u32) -> bool {
+    matches!(vk, 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+/// The installed keyboard layouts.
+fn layouts() -> Vec<HKL> {
+    let mut list = [HKL::default(); 64];
+    let n = (unsafe { GetKeyboardLayoutList(Some(&mut list)) }.max(0) as usize).min(list.len());
+    list[..n].to_vec()
+}
+
+/// Which key on the keyboard the hotkey is (its scan code), 0 if unknown.
+fn scan_code(h: Hotkey) -> u32 {
+    if h.sc != 0 {
+        return h.sc;
+    }
+    // saved by 0.2.10 or older: only the key code, from whichever layout was on then
+    let in_layouts = layouts().into_iter().map(|hkl| unsafe { MapVirtualKeyExW(h.key, MAPVK_VK_TO_VSC, hkl) });
+    old_scan_code(in_layouts, unsafe { MapVirtualKeyW(h.key, MAPVK_VK_TO_VSC) })
+}
+
+/// For a key code saved without its scan code: the key left of 1 if it is that key in any
+/// installed layout (the usual hotkey's key, so by far the likeliest pick), else the key
+/// it is in the layout that's on now.
+fn old_scan_code(in_layouts: impl IntoIterator<Item = u32>, now: u32) -> u32 {
+    if in_layouts.into_iter().any(|sc| sc == LEFT_OF_1) { LEFT_OF_1 } else { now }
 }
 
 pub fn current() -> Hotkey {
@@ -79,7 +117,7 @@ fn mod_names(mods: u32) -> Vec<&'static str> {
 /// Each key of a combination, in order: ["Ctrl", "Shift", "Space"].
 fn parts(h: Hotkey) -> Vec<String> {
     let mut v: Vec<String> = mod_names(h.mods).into_iter().map(String::from).collect();
-    v.push(key_name(h.key));
+    v.push(hotkey_key_name(h));
     v
 }
 
@@ -88,28 +126,42 @@ pub fn label(h: Hotkey) -> String {
     parts(h).join("+")
 }
 
-/// How many other keyboard layouts get their own copy of the usual hotkey.
+/// The hotkey's key's name. For a punctuation key, the name of the key that was pressed,
+/// in the layout that's on now: Alt+` picked on a US layout stays "`" on a UK one, where
+/// its US key code is the ' key.
+fn hotkey_key_name(h: Hotkey) -> String {
+    let sc = scan_code(h);
+    if is_punctuation(h.key) && sc != 0 {
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetKeyNameTextW(((sc & 0xff) as i32) << 16, &mut buf) };
+        if n > 0 {
+            return String::from_utf16_lossy(&buf[..n as usize]);
+        }
+    }
+    key_name(h.key)
+}
+
+/// How many other keyboard layouts get their own copy of the hotkey.
 const MAX_LAYOUTS: usize = 8;
 
-/// The key codes the usual hotkey's key has on the other keyboard layouts installed.
+/// The key codes the hotkey's key has on the other keyboard layouts installed.
 /// Windows matches a hotkey by key code, and the key left of 1 is ` (VK_OEM_3) on a US
-/// layout but VK_OEM_8 on a UK one, so with both installed Win+` only worked in the
-/// layout that was on when Onion Launcher started.
+/// layout but VK_OEM_8 on a UK one, so with both installed Alt+` only worked in the
+/// layout it was picked in. Only punctuation keys get copies: letters move between
+/// layouts too (Z and Y on German), but taking Ctrl+Alt+Y as well would steal it.
 fn other_layout_keys(h: Hotkey) -> Vec<u32> {
-    if h != default_key() {
+    let sc = scan_code(h);
+    if !is_punctuation(h.key) || sc == 0 {
         return Vec::new();
     }
-    unsafe {
-        let mut list = [HKL::default(); 64];
-        let n = (GetKeyboardLayoutList(Some(&mut list)).max(0) as usize).min(list.len());
-        extra_keys(h.key, list[..n].iter().map(|hkl| MapVirtualKeyExW(0x29, MAPVK_VSC_TO_VK, *hkl)))
-    }
+    let mapped = layouts().into_iter().map(|hkl| unsafe { MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK, hkl) });
+    extra_keys(h.key, mapped)
 }
 
 fn extra_keys(primary: u32, mapped: impl IntoIterator<Item = u32>) -> Vec<u32> {
     let mut keys = Vec::new();
     for vk in mapped {
-        if vk != 0 && vk != primary && !keys.contains(&vk) && keys.len() < MAX_LAYOUTS {
+        if is_punctuation(vk) && vk != primary && !keys.contains(&vk) && keys.len() < MAX_LAYOUTS {
             keys.push(vk);
         }
     }
@@ -240,7 +292,7 @@ pub fn hold(mods: u32) {
 /// Checks a pressed combination and, if Windows lets us have it, saves it.
 pub fn try_set(mods: u32, key: u32) {
     let s = st();
-    let h = Hotkey { mods, key };
+    let h = pressed(mods, key);
     s.capture.tried = Some(h);
     s.capture.note = if mods & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_WIN.0) == 0 {
         Note::NeedsModifier
@@ -264,10 +316,10 @@ pub fn try_set(mods: u32, key: u32) {
 
 /// What the installer's pick saves as: the usual one is kept as "none" (so it follows
 /// the keyboard layout). None if the pick isn't a hotkey the Change hotkey screen allows.
-fn installer_pick(mods: u32, key: u32, usual: Hotkey) -> Option<Option<Hotkey>> {
+fn installer_pick(h: Hotkey, usual: Hotkey) -> Option<Option<Hotkey>> {
+    let (mods, key) = (h.mods, h.key);
     let all = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
     let ok = mods & !all == 0 && mods & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_WIN.0) != 0 && (1..=0xFE).contains(&key) && !(mods == MOD_ALT.0 && key == VK_F4.0 as u32);
-    let h = Hotkey { mods, key };
     ok.then_some((h != usual).then_some(h))
 }
 
@@ -276,7 +328,9 @@ fn installer_pick(mods: u32, key: u32, usual: Hotkey) -> Option<Option<Hotkey>> 
 pub fn set_from_installer(args: &[String]) {
     let n = |i: usize| args.get(i).and_then(|v| v.parse::<u32>().ok());
     let (Some(mods), Some(key)) = (n(2), n(3)) else { return };
-    let Some(hotkey) = installer_pick(mods, key, default_key()) else { return };
+    // started in the same keyboard layout as the installer, so its key code gives the
+    // same key here
+    let Some(hotkey) = installer_pick(pressed(mods, key), default_key()) else { return };
     let path = config::config_path(args);
     let (mut cfg, _) = config::Config::load(&path);
     cfg.hotkey = hotkey;
@@ -375,7 +429,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_hotkey_includes_the_us_and_uk_key_codes() {
+    fn the_key_left_of_1_includes_the_us_and_uk_key_codes() {
         let us = u32::from(VK_OEM_3.0);
         let uk = u32::from(VK_OEM_8.0);
         assert_eq!(extra_keys(us, [us, uk]), vec![uk]);
@@ -383,30 +437,51 @@ mod tests {
     }
 
     #[test]
-    fn layout_aliases_skip_failed_mappings_and_duplicate_keys() {
-        assert_eq!(extra_keys(192, [0, 192, 223, 223, 0, 220]), vec![223, 220]);
+    fn layout_aliases_skip_failed_mappings_duplicates_and_letters() {
+        assert_eq!(extra_keys(192, [0, 192, 223, 223, 0, 220, u32::from(b'Y')]), vec![223, 220]);
+    }
+
+    #[test]
+    fn only_punctuation_keys_change_with_the_layout() {
+        for vk in [0xBA, 0xC0, 0xDB, 0xDF, 0xE2] {
+            assert!(is_punctuation(vk), "{vk:#x}");
+        }
+        for vk in [u32::from(b'A'), u32::from(b'1'), 0x20, VK_F5.0 as u32, VK_NEXT.0 as u32] {
+            assert!(!is_punctuation(vk), "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn an_old_saved_backtick_is_still_the_key_left_of_1() {
+        // Alt+` saved by 0.2.10 on a US layout (192), read with the UK layout on, where
+        // 192 is the ' key (0x28) and the key left of 1 is 223
+        assert_eq!(old_scan_code([LEFT_OF_1, 0x28], 0x28), LEFT_OF_1);
+        // a key that is never the key left of 1: the one it is now
+        assert_eq!(old_scan_code([0x1a, 0x1a], 0x1a), 0x1a);
     }
 
     #[test]
     fn installer_pick_keeps_the_usual_one_as_none() {
-        let usual = Hotkey { mods: MOD_WIN.0, key: 192 };
-        let ctrl_space = Hotkey { mods: MOD_CONTROL.0, key: 0x20 };
-        assert_eq!(installer_pick(MOD_WIN.0, 192, usual), Some(None));
-        assert_eq!(installer_pick(MOD_CONTROL.0, 0x20, usual), Some(Some(ctrl_space)));
+        let usual = Hotkey { mods: MOD_WIN.0, key: 192, sc: LEFT_OF_1 };
+        let ctrl_space = Hotkey { mods: MOD_CONTROL.0, key: 0x20, sc: 0x39 };
+        assert_eq!(installer_pick(usual, usual), Some(None));
+        assert_eq!(installer_pick(ctrl_space, usual), Some(Some(ctrl_space)));
     }
 
     #[test]
     fn installer_pick_refuses_what_the_screen_refuses() {
-        let usual = Hotkey { mods: MOD_WIN.0, key: 192 };
-        assert_eq!(installer_pick(0, 0x20, usual), None);
-        assert_eq!(installer_pick(MOD_SHIFT.0, 0x41, usual), None);
-        assert_eq!(installer_pick(MOD_ALT.0, VK_F4.0 as u32, usual), None);
-        assert_eq!(installer_pick(MOD_CONTROL.0, 0, usual), None);
-        assert_eq!(installer_pick(MOD_CONTROL.0 | 0x4000, 0x20, usual), None);
+        let usual = Hotkey { mods: MOD_WIN.0, key: 192, sc: LEFT_OF_1 };
+        let pick = |mods, key| installer_pick(Hotkey { mods, key, sc: 0 }, usual);
+        assert_eq!(pick(0, 0x20), None);
+        assert_eq!(pick(MOD_SHIFT.0, 0x41), None);
+        assert_eq!(pick(MOD_ALT.0, VK_F4.0 as u32), None);
+        assert_eq!(pick(MOD_CONTROL.0, 0), None);
+        assert_eq!(pick(MOD_CONTROL.0 | 0x4000, 0x20), None);
     }
 
     #[test]
     fn every_alias_fits_in_the_unregistered_id_range() {
-        assert_eq!(extra_keys(99, 1..20), (1..=MAX_LAYOUTS as u32).collect::<Vec<_>>());
+        let all_punctuation = (0xBA..0xE3).filter(|&vk| is_punctuation(vk));
+        assert_eq!(extra_keys(99, 0xBA..0xE3), all_punctuation.take(MAX_LAYOUTS).collect::<Vec<_>>());
     }
 }

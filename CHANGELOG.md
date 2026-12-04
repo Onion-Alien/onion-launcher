@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a hotkey picked on one keyboard layout (like Ctrl + ` with UK on) showed as
+  "Key 223" with another layout on, and only opened the box in the layout it was picked
+  in. Every punctuation key now works in every installed layout and shows its real name.
+  The hotkey now also saves which key on the keyboard was pressed, not only its key code.
+
 ## 0.2.10 (2026-11-14)
 
 - **Pick your hotkey when you install:** the installer shows the hotkey (Win + `, or the

@@ -47,11 +47,19 @@ impl App {
 }
 
 /// A key combination for RegisterHotKey: `mods` is MOD_ALT | MOD_CONTROL | MOD_SHIFT |
-/// MOD_WIN bits, `key` a virtual-key code.
+/// MOD_WIN bits, `key` a virtual-key code, `sc` the scan code of the key pressed (which
+/// key it is on the keyboard, the same in every layout). `sc` is 0 in files saved by 0.2.10
+/// and older.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Hotkey {
     pub mods: u32,
     pub key: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sc: u32,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -195,10 +203,19 @@ mod tests {
         let mut c = Config::default();
         c.save(&p);
         assert!(!std::fs::read_to_string(&p).unwrap().contains("hotkey"));
-        c.hotkey = Some(Hotkey { mods: 2 | 4, key: 0x20 });
+        c.hotkey = Some(Hotkey { mods: 2 | 4, key: 0x20, sc: 0x39 });
         c.save(&p);
         let (back, _) = Config::load(&p);
-        assert_eq!(back.hotkey, Some(Hotkey { mods: 6, key: 0x20 }));
+        assert_eq!(back.hotkey, Some(Hotkey { mods: 6, key: 0x20, sc: 0x39 }));
+    }
+
+    #[test]
+    fn reads_a_hotkey_saved_without_a_scan_code() {
+        let d = temp_dir("old-hotkey");
+        let p = d.join("apps.json");
+        std::fs::write(&p, r#"{"apps":[],"hotkey":{"mods":1,"key":192}}"#).unwrap();
+        let (back, _) = Config::load(&p);
+        assert_eq!(back.hotkey, Some(Hotkey { mods: 1, key: 192, sc: 0 }));
     }
 
     #[test]
