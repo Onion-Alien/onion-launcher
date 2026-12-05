@@ -13,8 +13,9 @@
   `HKCU\...\Run\OnionLauncher` to start it with Windows. Uninstalling removes all of
   them and leaves your list.
 - **It reads:** that file, Start's app list (`shell:AppsFolder` and the Start menu shortcuts,
-  once when it starts, for the **+** search), the icons of your apps, and one Windows
-  setting (light or dark mode).
+  once when it starts, for the **+** search), open windows' program paths (only when you
+  switch to the **Open apps** tab), the icons of your apps, and one Windows setting (light
+  or dark mode).
 - **It runs programs only when you ask:** clicking a tile or pressing its number opens it
   the same way Explorer would. It starts with Windows only if you ticked that box when
   installing.

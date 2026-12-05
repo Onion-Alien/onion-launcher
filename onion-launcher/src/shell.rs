@@ -2,17 +2,24 @@
 //! raw pixels, the file picker, the clipboard and the light/dark setting.
 
 use crate::config::App;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+};
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
@@ -89,6 +96,226 @@ pub fn installed_apps() -> Vec<App> {
     out.sort_by_cached_key(|a| a.name.to_lowercase());
     out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
     out
+}
+
+/// Every app that currently has an open window on screen, deduplicated by path.
+/// Packaged (Store/MSIX) apps resolve to `shell:AppsFolder\<AUMID>` so launching
+/// and icons match Start; normal desktop/portable apps resolve to their `.exe` path.
+pub fn open_apps() -> Vec<App> {
+    let mut windows: Vec<(HWND, u32)> = vec![];
+    unsafe {
+        let _ = EnumWindows(Some(collect_open_window), LPARAM(&mut windows as *mut _ as isize));
+    }
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut seen = HashSet::new();
+    let mut out = vec![];
+
+    for (hwnd, mut pid) in windows {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let Some(mut exe) = process_exe_path(pid) else { continue };
+        if exe_file_name(&exe).eq_ignore_ascii_case("applicationframehost.exe") {
+            let Some(child_pid) = find_child_pid(hwnd, pid) else { continue };
+            if child_pid == self_pid {
+                continue;
+            }
+            pid = child_pid;
+            let Some(child_exe) = process_exe_path(pid) else { continue };
+            exe = child_exe;
+        }
+        if is_ignored_shell_host(exe_file_name(&exe)) {
+            continue;
+        }
+
+        let (name, path) = if let Some(aumid) = process_aumid(pid) {
+            let shell_path = format!(r"shell:AppsFolder\{aumid}");
+            let name = shell_display_name(&shell_path)
+                .or_else(|| exe_description(&exe))
+                .unwrap_or_else(|| App::from_path(&exe).name);
+            (name, shell_path)
+        } else {
+            let name = exe_description(&exe).unwrap_or_else(|| App::from_path(&exe).name);
+            (name, exe)
+        };
+
+        if seen.insert(path.to_lowercase()) {
+            out.push(App::new(name, path, String::new()));
+        }
+    }
+
+    out.sort_by_cached_key(|a| a.name.to_lowercase());
+    out
+}
+
+unsafe extern "system" fn collect_open_window(hwnd: HWND, lp: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) <= 0 {
+        return TRUE;
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let app_win = (ex & WS_EX_APPWINDOW.0) != 0;
+    if !app_win {
+        if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+            return TRUE;
+        }
+        if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
+            return TRUE;
+        }
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0 {
+        return TRUE;
+    }
+    let mut cls = [0u16; 128];
+    let n = GetClassNameW(hwnd, &mut cls) as usize;
+    if n > 0 {
+        let class = String::from_utf16_lossy(&cls[..n]);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return TRUE;
+        }
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != 0 {
+        let list = &mut *(lp.0 as *mut Vec<(HWND, u32)>);
+        list.push((hwnd, pid));
+    }
+    TRUE
+}
+
+fn find_child_pid(parent: HWND, host_pid: u32) -> Option<u32> {
+    struct Find {
+        host_pid: u32,
+        found: Option<u32>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let f = &mut *(lp.0 as *mut Find);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != f.host_pid {
+            f.found = Some(pid);
+            return FALSE;
+        }
+        TRUE
+    }
+    let mut find = Find { host_pid, found: None };
+    unsafe {
+        let _ = EnumChildWindows(parent, Some(cb), LPARAM(&mut find as *mut _ as isize));
+    }
+    find.found
+}
+
+fn process_exe_path(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn process_aumid(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut len = 0u32;
+        let err = GetApplicationUserModelId(h, &mut len, PWSTR::null());
+        if err != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let err = GetApplicationUserModelId(h, &mut len, PWSTR(buf.as_mut_ptr()));
+        let _ = CloseHandle(h);
+        if err != ERROR_SUCCESS {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]);
+        let s = s.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+}
+
+fn shell_display_name(parsing_name: &str) -> Option<String> {
+    let pw = wide(parsing_name);
+    unsafe {
+        let item = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None).ok()?;
+        let p = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s.and_then(|n| clean_app_name(&n))
+    }
+}
+
+/// Reads FileDescription (or ProductName) from an executable's version resource.
+fn exe_description(path: &str) -> Option<String> {
+    let pw = wide(path);
+    unsafe {
+        let mut handle = 0u32;
+        let sz = GetFileVersionInfoSizeW(PCWSTR(pw.as_ptr()), Some(&mut handle));
+        if sz == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; sz as usize];
+        GetFileVersionInfoW(PCWSTR(pw.as_ptr()), 0, sz, data.as_mut_ptr() as *mut c_void).ok()?;
+
+        let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+        let mut trans_len = 0u32;
+        let (lang, cp) = if VerQueryValueW(data.as_ptr() as *const c_void, w!(r"\VarFileInfo\Translation"), &mut trans_ptr, &mut trans_len).as_bool()
+            && !trans_ptr.is_null()
+            && trans_len >= 4
+        {
+            let pair = std::slice::from_raw_parts(trans_ptr as *const u16, 2);
+            (pair[0], pair[1])
+        } else {
+            (0x0409, 0x04B0)
+        };
+
+        for field in ["FileDescription", "ProductName"] {
+            let sub = wide(&format!(r"\StringFileInfo\{lang:04X}{cp:04X}\{field}"));
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            if VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(sub.as_ptr()), &mut ptr, &mut len).as_bool()
+                && !ptr.is_null()
+                && len > 1
+            {
+                let slice = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let raw = String::from_utf16_lossy(&slice[..end]);
+                if let Some(name) = clean_app_name(&raw) {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn clean_app_name(raw: &str) -> Option<String> {
+    let s: String = raw.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn exe_file_name(path: &str) -> &str {
+    Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("")
+}
+
+fn is_ignored_shell_host(file_name: &str) -> bool {
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "applicationframehost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+    )
 }
 
 /// URL -> IconFile for every .url shortcut in the two Start menu folders.
@@ -350,5 +577,34 @@ pub fn clipboard_text(owner: HWND) -> Option<String> {
         }
         let _ = CloseClipboard();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_app_name_trims_and_drops_control_chars() {
+        assert_eq!(clean_app_name("  My App\t\r\nSecond line "), Some("My App".into()));
+        assert_eq!(clean_app_name("   \n\t "), None);
+    }
+
+    #[test]
+    fn shell_host_filter_skips_windows_hosts_only() {
+        assert!(is_ignored_shell_host("ApplicationFrameHost.exe"));
+        assert!(is_ignored_shell_host("SearchHost.exe"));
+        assert!(!is_ignored_shell_host("notepad.exe"));
+    }
+
+    #[test]
+    fn open_apps_deduplicates_and_runs_cleanly() {
+        let apps = open_apps();
+        let mut paths = HashSet::new();
+        for a in &apps {
+            assert!(!a.name.is_empty());
+            assert!(!a.path.is_empty());
+            assert!(paths.insert(a.path.to_lowercase()), "duplicate open app path: {}", a.path);
+        }
     }
 }

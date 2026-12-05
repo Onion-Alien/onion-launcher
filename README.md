@@ -23,8 +23,9 @@ Version **0.2.11** · [VirusTotal: 69 of 69 clean](https://www.virustotal.com/gu
   **Alt + Q**. Pick it when you install, or later: right-click the tray icon, pick
   **Change hotkey...**, and press the new keys. **Esc** keeps the old one.
 - **Open an app:** click it, or press its number (**1** to **9**, then **0**).
-- **Add apps:** click the **+** tile (or press **+**) to search every app on the PC, then click
-  one or press **Enter**. **Browse files** at the bottom picks any program or shortcut.
+- **Add apps:** click the **+** tile (or press **+**) to search every app on the PC, or
+  switch to **Open apps** to pick from apps that are currently open, then click one or press
+  **Enter**. **Browse files** at the bottom picks any program or shortcut.
   You can also drop files straight onto the box.
 - **Move apps around:** drag a tile to a new spot.
 - **Categories:** right-click an app, **Move to category > New category...**, and give it a

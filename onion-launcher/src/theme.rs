@@ -71,3 +71,4 @@ pub const G_BACK: &str = "\u{E72B}";
 pub const G_FOLDER: &str = "\u{E838}";
 pub const G_CHECK: &str = "\u{E73E}";
 pub const G_DELETE: &str = "\u{E74D}";
+pub const G_REFRESH: &str = "\u{E72C}";
