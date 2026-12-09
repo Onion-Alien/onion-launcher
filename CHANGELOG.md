@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.12 (2026-12-09)
+
+- **Open apps:** the **+** screen has a new **Open apps** tab next to **All apps**. It
+  lists the apps you have open right now, so you can add one that isn't in the Start
+  menu (a portable app, one you just installed) without hunting for its file. Press
+  **Tab** to switch between the two lists, and **F5** (or click **Open apps** again) to
+  look again.
+
 ## 0.2.11 (2026-12-04)
 
 - Fixed: a hotkey picked on one keyboard layout (like Ctrl + ` with UK on) showed as
