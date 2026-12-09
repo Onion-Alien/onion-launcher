@@ -28,7 +28,7 @@ use gfx::{hex, Gfx, Rect};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
-use theme::{Theme, G_ADD, G_BACK, G_CHECK, G_DELETE, G_FOLDER, G_SEARCH};
+use theme::{Theme, G_ADD, G_BACK, G_CHECK, G_DELETE, G_FOLDER, G_REFRESH, G_SEARCH};
 
 use windows::core::{w, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -92,6 +92,7 @@ enum Hit {
     AddTile,
     Heading(usize),
     Field,
+    Tab(add::Tab),
     Row(usize),
     Scrollbar,
     Back,
@@ -143,9 +144,13 @@ struct State {
     /// every app on the PC (for "+"), once the background scan is done
     installed: Vec<add::Entry>,
     installed_ready: bool,
+    /// currently open apps (for the "Open apps" tab in "+")
+    open_apps: Vec<add::Entry>,
+    open_ready: bool,
+    add_tab: add::Tab,
     /// the list icons have been queued (done the first time "+" opens)
     icons_queued: bool,
-    /// list row -> (index into installed, matched chars start..end in UTF-16)
+    /// list row -> (index into the active list, matched chars start..end in UTF-16)
     shown: Vec<(usize, Option<(u32, u32)>)>,
     query: String,
     /// caret position, in bytes into query
@@ -394,6 +399,7 @@ fn set_mode(m: Mode) {
     s.shown_at = Instant::now();
     match m {
         Mode::Add => {
+            s.add_tab = add::Tab::All;
             s.query.clear();
             s.caret = 0;
             add::refill();
@@ -549,6 +555,7 @@ fn act(h: Hit) {
     match h {
         Hit::Tile(i) if i < s.cfg.apps.len() => launch(i),
         Hit::AddTile => set_mode(Mode::Add),
+        Hit::Tab(tab) => add::set_tab(tab),
         Hit::Row(r) => add::add_row(r),
         Hit::Back => set_mode(Mode::Grid),
         Hit::Browse => add::browse(),
@@ -661,8 +668,19 @@ fn on_loaded() {
                 s.installed_ready = true;
                 log(&format!("app list arrived: {} apps", s.installed.len()));
                 if s.mode == Mode::Add {
-                    add::refill();
+                    if s.add_tab == add::Tab::All {
+                        add::refill();
+                    }
                     add::queue_icons();
+                }
+            }
+            worker::Done::OpenApps(apps) => {
+                s.open_apps = apps.into_iter().map(add::Entry::new).collect();
+                s.open_ready = true;
+                log(&format!("open apps arrived: {} apps", s.open_apps.len()));
+                if s.mode == Mode::Add && s.add_tab == add::Tab::Open {
+                    add::refill();
+                    add::queue_open_icons();
                 }
             }
         }
@@ -924,6 +942,9 @@ fn main() {
             cfg_path,
             installed: vec![],
             installed_ready: false,
+            open_apps: vec![],
+            open_ready: false,
+            add_tab: add::Tab::All,
             icons_queued: false,
             shown: vec![],
             query: String::new(),

@@ -15,11 +15,13 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Job {
     Icon(String, u32),
     Installed,
+    OpenApps,
 }
 
 pub enum Done {
     Icon(String, u32, Option<Pixels>),
     Installed(Vec<App>),
+    OpenApps(Vec<App>),
 }
 
 struct Shared {
@@ -62,6 +64,7 @@ pub fn start(hwnd: HWND, msg: u32) {
                     Done::Icon(src, px, p)
                 }
                 Job::Installed => Done::Installed(shell::installed_apps()),
+                Job::OpenApps => Done::OpenApps(shell::open_apps()),
             };
             sh.done.lock().unwrap().push(done);
             // one wake-up message per batch, not one per icon

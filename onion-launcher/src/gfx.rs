@@ -73,6 +73,8 @@ pub struct Fonts {
     pub badge: IDWriteTextFormat,
     /// category headings: 12 semibold
     pub head: IDWriteTextFormat,
+    /// centred 12 semibold (active tab label)
+    pub head_c: IDWriteTextFormat,
     /// centred one-liners: 12, 14 semibold, 12
     pub label: IDWriteTextFormat,
     pub strong_c: IDWriteTextFormat,
@@ -154,6 +156,7 @@ impl Gfx {
                 small_right: format(&dw, text, 12.0, DWRITE_FONT_WEIGHT_NORMAL, r, false)?,
                 badge: format(&dw, text, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c, false)?,
                 head: format(&dw, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l, false)?,
+                head_c: format(&dw, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c, false)?,
                 label: format(&dw, text, 12.0, DWRITE_FONT_WEIGHT_NORMAL, c, false)?,
                 strong_c: format(&dw, text, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c, false)?,
                 small_c: format(&dw, text, 12.0, DWRITE_FONT_WEIGHT_NORMAL, c, false)?,

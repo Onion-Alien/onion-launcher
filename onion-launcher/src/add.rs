@@ -1,15 +1,23 @@
-//! The "+" screen: a search box over every app on the PC, a scrolling list
-//! (click or Enter adds one), and Back / Browse files at the bottom.
+//! The "+" screen: a search box over every app on the PC or currently open
+//! apps, a scrolling list (click or Enter adds one), and Back / Browse files
+//! at the bottom.
 
 use crate::*;
 
 /// Height of the whole screen, in DIPs.
 pub const ADD_H: f32 = 464.0;
+const TABS_H: f32 = 30.0;
 const ROW_H: f32 = 40.0;
 const FOOT_H: f32 = 52.0;
 const LIST_ICON: f32 = 24.0;
 /// space on the right of the list for the scrollbar, so it never touches a row
 const GUTTER: f32 = 14.0;
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum Tab {
+    All,
+    Open,
+}
 
 /// An installed app with its name lower-cased once (searching is per key press).
 pub struct Entry {
@@ -28,8 +36,20 @@ impl Entry {
 pub fn field_rect() -> Rect {
     Rect::new(PAD, PAD, WIDTH - 2.0 * PAD, FIELD_H)
 }
+pub fn tabs_rect() -> Rect {
+    Rect::new(PAD, PAD + FIELD_H + 8.0, WIDTH - 2.0 * PAD, TABS_H)
+}
+pub fn tab_rect(tab: Tab) -> Rect {
+    let r = tabs_rect().inset(3.0);
+    let gap = 2.0;
+    let w = (r.w - gap) / 2.0;
+    match tab {
+        Tab::All => Rect::new(r.x, r.y, w, r.h),
+        Tab::Open => Rect::new(r.x + w + gap, r.y, w, r.h),
+    }
+}
 pub fn list_rect() -> Rect {
-    let top = PAD + FIELD_H + 12.0;
+    let top = tabs_rect().bottom() + 8.0;
     Rect::new(PAD, top, WIDTH - 2.0 * PAD, ADD_H - FOOT_H - top - 10.0)
 }
 fn back_rect() -> Rect {
@@ -61,6 +81,10 @@ pub fn hit(s: &State, x: f32, y: f32) -> Option<Hit> {
     let l = list_rect();
     if field_rect().contains(x, y) {
         Some(Hit::Field)
+    } else if tab_rect(Tab::All).contains(x, y) {
+        Some(Hit::Tab(Tab::All))
+    } else if tab_rect(Tab::Open).contains(x, y) {
+        Some(Hit::Tab(Tab::Open))
     } else if back_rect().contains(x, y) {
         Some(Hit::Back)
     } else if browse_rect().contains(x, y) {
@@ -76,6 +100,25 @@ pub fn hit(s: &State, x: f32, y: f32) -> Option<Hit> {
     }
 }
 
+fn active_entries(s: &State) -> &[Entry] {
+    match s.add_tab {
+        Tab::All => &s.installed,
+        Tab::Open => &s.open_apps,
+    }
+}
+
+/// Switches between "All apps" and "Open apps" (re-scanning when Open apps is picked).
+pub fn set_tab(tab: Tab) {
+    let s = st();
+    s.add_tab = tab;
+    if tab == Tab::Open {
+        s.open_ready = false;
+        s.open_apps.clear();
+        worker::push(worker::Job::OpenApps, true);
+    }
+    refill();
+}
+
 // ---------- searching ----------
 
 /// Lower-cases char by char (same char count), so match positions map back
@@ -88,11 +131,20 @@ fn fold(s: &str) -> String {
 /// then anywhere in the name; alphabetical within each group.
 pub fn refill() {
     let s = st();
-    let q = fold(s.query.trim());
-    // (how well it matches, index into `installed`, where the match is in the name)
-    type Hit = (u8, usize, Option<(u32, u32)>);
-    let mut hits: Vec<Hit> = vec![];
-    for (i, e) in s.installed.iter().enumerate() {
+    let entries = active_entries(s);
+    s.shown = filter_entries(entries, &s.query);
+    s.sel = 0;
+    s.scroll = 0.0;
+    s.scroll_to = 0.0;
+    invalidate();
+}
+
+fn filter_entries(entries: &[Entry], query: &str) -> Vec<(usize, Option<(u32, u32)>)> {
+    let q = fold(query.trim());
+    // (how well it matches, index into `entries`, where the match is in the name)
+    type Match = (u8, usize, Option<(u32, u32)>);
+    let mut hits: Vec<Match> = vec![];
+    for (i, e) in entries.iter().enumerate() {
         if q.is_empty() {
             hits.push((0, i, None));
             continue;
@@ -111,11 +163,7 @@ pub fn refill() {
         hits.push((rank, i, Some((start, end - start))));
     }
     hits.sort_by_key(|h| (h.0, h.1));
-    s.shown = hits.into_iter().map(|(_, i, m)| (i, m)).collect();
-    s.sel = 0;
-    s.scroll = 0.0;
-    s.scroll_to = 0.0;
-    invalidate();
+    hits.into_iter().map(|(_, i, m)| (i, m)).collect()
 }
 
 /// Highlights a row and scrolls it into view.
@@ -140,7 +188,8 @@ fn select(row: usize) {
 pub fn add_row(row: usize) {
     let s = st();
     let Some(&(i, _)) = s.shown.get(row) else { return };
-    add_apps(vec![s.installed[i].app.clone()]);
+    let Some(e) = active_entries(s).get(i) else { return };
+    add_apps(vec![e.app.clone()]);
     set_mode(Mode::Grid);
 }
 
@@ -172,6 +221,15 @@ pub fn queue_icons() {
     }
 }
 
+/// Queues icons for the open-apps list right after a scan completes.
+pub fn queue_open_icons() {
+    let s = st();
+    let px = icon_px(s, LIST_ICON);
+    for e in &s.open_apps {
+        s.icons.get(e.app.icon_source(), px, true);
+    }
+}
+
 // ---------- input ----------
 
 /// Keys on this screen. True = used.
@@ -180,6 +238,8 @@ pub fn on_key(vk: VIRTUAL_KEY) -> bool {
     let n = s.shown.len();
     match vk {
         VK_RETURN => add_row(s.sel),
+        VK_TAB => set_tab(if s.add_tab == Tab::All { Tab::Open } else { Tab::All }),
+        VK_F5 if s.add_tab == Tab::Open => set_tab(Tab::Open),
         VK_ESCAPE if s.query.is_empty() => set_mode(Mode::Grid),
         VK_ESCAPE => field::clear(),
         VK_DOWN if n > 0 => select(s.sel + 1),
@@ -239,9 +299,46 @@ pub fn paint(s: &mut State, th: &Theme) {
     g.set_alpha(p);
     g.translate(0.0, (1.0 - p) * 4.0);
 
-    field::draw(g, th, field_rect(), &s.query, s.caret, s.caret_on, "Search apps on this PC", Some(G_SEARCH));
+    let hint = match s.add_tab {
+        Tab::All => "Search apps on this PC",
+        Tab::Open => "Search open apps",
+    };
+    field::draw(g, th, field_rect(), &s.query, s.caret, s.caret_on, hint, Some(G_SEARCH));
+
+    // tabs: "All apps" | "Open apps"
+    let tr = tabs_rect();
+    g.fill(tr, 6.0, th.field);
+    g.outline(tr, 6.0, th.stroke);
+    for (tab, label) in [(Tab::All, "All apps"), (Tab::Open, "Open apps")] {
+        let r = tab_rect(tab);
+        let active = s.add_tab == tab;
+        let hovered = s.hover == Some(Hit::Tab(tab));
+        let pressed = s.pressed == Some(Hit::Tab(tab));
+        if active {
+            g.fill(r, 4.0, if pressed { th.pressed } else { th.selected });
+            g.clip(Rect::new(r.x, r.bottom() - 2.0, r.w, 2.0));
+            g.fill(r, 4.0, th.accent);
+            g.unclip();
+            g.text(label, r, &g.f.head_c, th.text);
+            if tab == Tab::Open {
+                // subtle refresh glyph on the right so re-scanning is discoverable
+                g.text(G_REFRESH, Rect::new(r.right() - 22.0, r.y + 0.5, 16.0, r.h), &g.f.icon12, if hovered { th.text } else { th.text3 });
+            }
+        } else {
+            if pressed {
+                g.fill(r, 4.0, th.pressed);
+            } else if hovered {
+                g.fill(r, 4.0, th.hover);
+            }
+            g.text(label, r, &g.f.label, if hovered { th.text } else { th.text2 });
+        }
+    }
 
     // results: only the rows in view
+    let entries = match s.add_tab {
+        Tab::All => &s.installed,
+        Tab::Open => &s.open_apps,
+    };
     let l = list_rect();
     let row_w = if thumb_at.is_some() { l.w - GUTTER } else { l.w };
     g.clip(l);
@@ -249,7 +346,7 @@ pub fn paint(s: &mut State, th: &Theme) {
     let rows = (l.h / ROW_H) as usize + 2;
     for row in first..(first + rows).min(s.shown.len()) {
         let (i, m) = s.shown[row];
-        let e = &s.installed[i];
+        let e = &entries[i];
         let rr = Rect::new(l.x, l.y + row as f32 * ROW_H - s.scroll + 2.0, row_w, ROW_H - 4.0);
         if row == s.sel {
             g.fill(rr, 5.0, th.selected);
@@ -284,12 +381,13 @@ pub fn paint(s: &mut State, th: &Theme) {
         let w = if wide { 6.0 } else { 3.0 };
         g.fill(Rect::new(l.right() - GUTTER / 2.0 - w / 2.0, ty + 2.0, w, h - 4.0), w / 2.0, if wide { th.text2 } else { th.text3 });
     }
-    let note = if !s.installed_ready {
-        Some(("Finding apps on this PC\u{2026}".to_string(), ""))
-    } else if s.shown.is_empty() {
-        Some((format!("No apps match \u{201C}{}\u{201D}", s.query.trim()), "Try Browse to pick a file instead"))
-    } else {
-        None
+    let note = match s.add_tab {
+        Tab::All if !s.installed_ready => Some(("Finding apps on this PC\u{2026}".to_string(), "")),
+        Tab::Open if !s.open_ready => Some(("Scanning open apps\u{2026}".to_string(), "")),
+        Tab::Open if s.open_apps.is_empty() => Some(("No open apps found".to_string(), "Open an app, or use Browse files")),
+        Tab::Open if s.shown.is_empty() => Some((format!("No open apps match \u{201C}{}\u{201D}", s.query.trim()), "Try All apps or Browse files")),
+        Tab::All if s.shown.is_empty() => Some((format!("No apps match \u{201C}{}\u{201D}", s.query.trim()), "Try Open apps or Browse files")),
+        _ => None,
     };
     if let Some((a, b)) = note {
         let cy = l.y + l.h * 0.4;
@@ -314,4 +412,31 @@ pub fn paint(s: &mut State, th: &Theme) {
     g.text("Browse files", Rect::new(o.x + 34.0, o.y, o.w - 40.0, o.h), &g.f.body, th.text);
     g.set_alpha(1.0);
     g.translate(0.0, 0.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_ranks_prefix_then_word_start_then_substring() {
+        let entries = vec![
+            Entry::new(App::new("SuperNote".into(), "a.exe".into(), String::new())),
+            Entry::new(App::new("My Note App".into(), "b.exe".into(), String::new())),
+            Entry::new(App::new("Notepad".into(), "c.exe".into(), String::new())),
+        ];
+        let shown = filter_entries(&entries, "note");
+        let names: Vec<&str> = shown.iter().map(|&(i, _)| entries[i].app.name.as_str()).collect();
+        assert_eq!(names, vec!["Notepad", "My Note App", "SuperNote"]);
+    }
+
+    #[test]
+    fn tab_rects_sit_inside_tabs_bar_without_overlapping() {
+        let bar = tabs_rect();
+        let all = tab_rect(Tab::All);
+        let open = tab_rect(Tab::Open);
+        assert!(all.x >= bar.x && open.right() <= bar.right());
+        assert!(all.right() < open.x);
+        assert!(list_rect().y > bar.bottom());
+    }
 }
